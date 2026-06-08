@@ -30,6 +30,39 @@ def _get_preexec_fn_values(filepath: Path) -> list:
     return values
 
 
+
+def _get_popen_creationflags_collisions(filepath: Path) -> list[int]:
+    """Return line numbers where Popen receives creationflags twice.
+
+    On Windows, passing ``creationflags=...`` explicitly and also expanding a
+    kwargs dict that may contain ``creationflags`` raises:
+    ``TypeError: subprocess.Popen() got multiple values for keyword argument
+    'creationflags'`` before the process starts.
+    """
+    source = filepath.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(filepath))
+    collisions = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_popen = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "Popen"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess"
+        )
+        if not is_popen:
+            continue
+        has_explicit_creationflags = any(
+            kw.arg == "creationflags" for kw in node.keywords if kw.arg is not None
+        )
+        has_kwargs_expansion = any(kw.arg is None for kw in node.keywords)
+        if has_explicit_creationflags and has_kwargs_expansion:
+            collisions.append(node.lineno)
+    return collisions
+
+
 class TestNoUnconditionalSetsid:
     """preexec_fn must never be a bare os.setsid reference."""
 
@@ -78,3 +111,19 @@ class TestKillpgGuarded:
                 assert "_IS_WINDOWS" in context or "else:" in context, (
                     f"{relpath}:{i + 1} has unguarded os.killpg/os.getpgid call"
                 )
+
+
+
+class TestNoDuplicateCreationflags:
+    """Popen must not receive creationflags both explicitly and via **kwargs."""
+
+    @pytest.mark.parametrize("relpath", GUARDED_FILES)
+    def test_popen_has_no_creationflags_kwargs_collision(self, relpath):
+        filepath = PROJECT_ROOT / relpath
+        if not filepath.exists():
+            pytest.skip(f"{relpath} not found")
+        collisions = _get_popen_creationflags_collisions(filepath)
+        assert collisions == [], (
+            f"{relpath} passes creationflags explicitly and via **kwargs at "
+            f"Popen line(s): {collisions}"
+        )
